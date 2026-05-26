@@ -80,6 +80,48 @@ app.get("/health", async (req, res) => {
   }
 });
 
+app.get("/info", (req, res) => {
+  const API_URL = "https://freeipapi.com/api/json";
+  fetch(API_URL)
+    .then((response) => response.json())
+    .then((data) => {
+      const report = {
+        timestamp: Date.now(),
+        data,
+        acurast: {
+          version: _STD_.app_info.version,
+          deviceAddress: _STD_.device.getAddress(),
+          deployment: {
+            id: _STD_.job.getId(),
+            slot: _STD_.job.getSlot(),
+            script: _STD_.scriptHash,
+          },
+          env: _STD_.env,
+        },
+      };
+
+      res.json({
+        MODEL_URL,
+        MODEL_NAME,
+        CUSTOM_WEBSITE_TITLE,
+        CUSTOM_SYSTEM_PROMPT,
+        REGISTER_URL,
+        report,
+      });
+    })
+    .catch((error) => {
+      console.error("Error fetching data:", error),
+        res.json({
+          MODEL_URL,
+          MODEL_NAME,
+          CUSTOM_WEBSITE_TITLE,
+          CUSTOM_SYSTEM_PROMPT,
+          REGISTER_URL,
+          error: error.message,
+        });
+    });
+});
+
 app.get("/errors", (req, res) => {
   res.json(getErrors());
 });

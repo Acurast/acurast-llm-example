@@ -7,9 +7,34 @@ import ReactMarkdown from "react-markdown";
 interface Message {
   sender: "user" | "bot";
   text: string;
+  toolCalls?: ToolCall[];
+  toolResults?: ToolResult[];
+}
+
+interface ToolCall {
+  id: string;
+  type: "function";
+  function: {
+    name: string;
+    arguments: string;
+  };
+}
+
+interface ToolResult {
+  toolCallId: string;
+  result: unknown;
+  error?: string;
+}
+
+interface ConversationMessage {
+  role: "user" | "assistant" | "tool";
+  content: string;
+  tool_calls?: ToolCall[];
+  tool_call_id?: string;
 }
 
 const DEFAULT_LLM_URL = "http://localhost:1234/v1/chat/completions";
+const DEFAULT_TOOLS_URL = "http://localhost:3001"; // Your hosted tools server
 
 export default function ChatInterface() {
   const [messages, setMessages] = useState<Message[]>([
@@ -20,6 +45,8 @@ export default function ChatInterface() {
   const [showSettings, setShowSettings] = useState(false);
   const [llmUrl, setLlmUrl] = useState(DEFAULT_LLM_URL);
   const [tempLlmUrl, setTempLlmUrl] = useState(DEFAULT_LLM_URL);
+  const [toolsUrl, setToolsUrl] = useState(DEFAULT_TOOLS_URL);
+  const [tempToolsUrl, setTempToolsUrl] = useState(DEFAULT_TOOLS_URL);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const chatContainerRef = useRef<HTMLDivElement>(null);
   const [safeAreaBottom, setSafeAreaBottom] = useState(0);
@@ -126,6 +153,11 @@ export default function ChatInterface() {
       setLlmUrl(savedUrl);
       setTempLlmUrl(savedUrl);
     }
+    const savedToolsUrl = localStorage.getItem("toolsUrl");
+    if (savedToolsUrl) {
+      setToolsUrl(savedToolsUrl);
+      setTempToolsUrl(savedToolsUrl);
+    }
   }, []);
 
   // Auto-scroll to bottom when messages change
@@ -133,9 +165,132 @@ export default function ChatInterface() {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages]);
 
+  // Available tools configuration
+  const availableTools = [
+    {
+      type: "function",
+      function: {
+        name: "get_weather",
+        description: "Get the current weather for a location",
+        parameters: {
+          type: "object",
+          properties: {
+            location: {
+              type: "string",
+              description: "The city and state, e.g. San Francisco, CA",
+            },
+          },
+          required: ["location"],
+        },
+      },
+    },
+    {
+      type: "function",
+      function: {
+        name: "search_web",
+        description: "Search the web for information",
+        parameters: {
+          type: "object",
+          properties: {
+            query: {
+              type: "string",
+              description: "The search query",
+            },
+          },
+          required: ["query"],
+        },
+      },
+    },
+  ];
+
+  // Execute tool calls against hosted server
+  const executeToolCalls = async (
+    toolCalls: ToolCall[]
+  ): Promise<ToolResult[]> => {
+    const results: ToolResult[] = [];
+
+    for (const toolCall of toolCalls) {
+      try {
+        const response = await fetch(
+          `${toolsUrl}/tools/${toolCall.function.name}`,
+          {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({
+              arguments: JSON.parse(toolCall.function.arguments),
+              toolCallId: toolCall.id,
+            }),
+          }
+        );
+
+        if (!response.ok) {
+          throw new Error(`Tool call failed: ${response.statusText}`);
+        }
+
+        const result = await response.json();
+        results.push({
+          toolCallId: toolCall.id,
+          result: result.data || result,
+        });
+      } catch (error) {
+        console.error(`Error executing tool ${toolCall.function.name}:`, error);
+        results.push({
+          toolCallId: toolCall.id,
+          result: null,
+          error: (error as Error).message,
+        });
+      }
+    }
+
+    return results;
+  };
+
+  // Build conversation history for LLM
+  const buildConversationHistory = (): ConversationMessage[] => {
+    const conversationMessages: ConversationMessage[] = [];
+
+    for (const msg of messages) {
+      if (msg.sender === "user") {
+        conversationMessages.push({
+          role: "user",
+          content: msg.text,
+        });
+      } else {
+        // Bot message
+        const assistantMessage: ConversationMessage = {
+          role: "assistant",
+          content: msg.text,
+        };
+
+        if (msg.toolCalls) {
+          assistantMessage.tool_calls = msg.toolCalls;
+        }
+
+        conversationMessages.push(assistantMessage);
+
+        // Add tool results if any
+        if (msg.toolResults) {
+          for (const toolResult of msg.toolResults) {
+            conversationMessages.push({
+              role: "tool",
+              tool_call_id: toolResult.toolCallId,
+              content: JSON.stringify(toolResult.result),
+            });
+          }
+        }
+      }
+    }
+
+    return conversationMessages;
+  };
+
   const handleSaveSettings = () => {
     setLlmUrl(tempLlmUrl);
+    setToolsUrl(tempToolsUrl);
     localStorage.setItem("llmUrl", tempLlmUrl);
+    localStorage.setItem("toolsUrl", tempToolsUrl);
     setShowSettings(false);
   };
 
@@ -148,73 +303,7 @@ export default function ChatInterface() {
     setIsTyping(true);
 
     try {
-      const response = await fetch(llmUrl, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          messages: [
-            {
-              role: "user",
-              content: input,
-            },
-          ],
-          model: "Qwen2.5-0.5B-Instruct-Q4_K_M.gguf",
-          temperature: 0.7,
-          stream: true,
-        }),
-      });
-
-      if (!response.ok) {
-        const errorText = await response.text();
-        console.error("LLM Server error:", errorText);
-        throw new Error(
-          `Failed to get response from LLM Server (${response.status}): ${errorText}`
-        );
-      }
-
-      const reader = response.body?.getReader();
-      if (!reader) {
-        throw new Error("Failed to create reader");
-      }
-
-      let accumulatedMessage = "";
-      setMessages((prev) => [...prev, { sender: "bot", text: "" }]);
-
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-
-        // Convert the chunk to text
-        const chunk = new TextDecoder().decode(value);
-        const lines = chunk.split("\n").filter((line) => line.trim() !== "");
-
-        for (const line of lines) {
-          if (line.startsWith("data: ")) {
-            const jsonString = line.slice(6);
-            if (jsonString === "[DONE]") continue;
-
-            try {
-              const jsonData = JSON.parse(jsonString);
-              const content = jsonData.choices[0]?.delta?.content;
-              if (content) {
-                accumulatedMessage += content;
-                setMessages((prev) => {
-                  const updatedMessages = [...prev];
-                  updatedMessages[updatedMessages.length - 1] = {
-                    sender: "bot",
-                    text: accumulatedMessage,
-                  };
-                  return updatedMessages;
-                });
-              }
-            } catch (e) {
-              console.error("Failed to parse JSON:", e);
-            }
-          }
-        }
-      }
+      await processLLMResponse(input);
     } catch (error) {
       console.error("Error:", error);
       receiveMessage(
@@ -222,6 +311,163 @@ export default function ChatInterface() {
       );
     } finally {
       setIsTyping(false);
+    }
+  };
+
+  const processLLMResponse = async (userInput?: string) => {
+    const conversationHistory = buildConversationHistory();
+
+    // If we have a new user input, add it to the conversation
+    if (userInput) {
+      conversationHistory.push({
+        role: "user",
+        content: userInput,
+      });
+    }
+
+    const response = await fetch(llmUrl, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        messages: conversationHistory,
+        model: "Qwen2.5-0.5B-Instruct-Q4_K_M.gguf",
+        temperature: 0.7,
+        stream: true,
+        tools: availableTools, // Include available tools
+        tool_choice: "auto", // Let the model decide when to use tools
+      }),
+    });
+
+    if (!response.ok) {
+      const errorText = await response.text();
+      console.error("LLM Server error:", errorText);
+      throw new Error(
+        `Failed to get response from LLM Server (${response.status}): ${errorText}`
+      );
+    }
+
+    const reader = response.body?.getReader();
+    if (!reader) {
+      throw new Error("Failed to create reader");
+    }
+
+    let accumulatedMessage = "";
+    const accumulatedToolCalls: ToolCall[] = [];
+    let currentToolCall: Partial<ToolCall> | null = null;
+
+    setMessages((prev) => [...prev, { sender: "bot", text: "" }]);
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+
+      const chunk = new TextDecoder().decode(value);
+      const lines = chunk.split("\n").filter((line) => line.trim() !== "");
+
+      for (const line of lines) {
+        if (line.startsWith("data: ")) {
+          const jsonString = line.slice(6);
+          if (jsonString === "[DONE]") continue;
+
+          try {
+            const jsonData = JSON.parse(jsonString);
+            const delta = jsonData.choices[0]?.delta;
+
+            if (delta?.content) {
+              accumulatedMessage += delta.content;
+              setMessages((prev) => {
+                const updatedMessages = [...prev];
+                updatedMessages[updatedMessages.length - 1] = {
+                  sender: "bot",
+                  text: accumulatedMessage,
+                };
+                return updatedMessages;
+              });
+            }
+
+            // Handle tool calls
+            if (delta?.tool_calls) {
+              for (const toolCallDelta of delta.tool_calls) {
+                if (toolCallDelta.id) {
+                  // Start of a new tool call
+                  currentToolCall = {
+                    id: toolCallDelta.id,
+                    type: "function",
+                    function: {
+                      name: "",
+                      arguments: "",
+                    },
+                  };
+                }
+
+                if (currentToolCall) {
+                  if (toolCallDelta.function?.name) {
+                    currentToolCall.function!.name +=
+                      toolCallDelta.function.name;
+                  }
+
+                  if (toolCallDelta.function?.arguments) {
+                    currentToolCall.function!.arguments +=
+                      toolCallDelta.function.arguments;
+                  }
+
+                  // If this seems to be the end of the tool call (you might need to adjust this logic)
+                  if (
+                    currentToolCall.id &&
+                    currentToolCall.function?.name &&
+                    toolCallDelta.function?.arguments?.includes("}")
+                  ) {
+                    accumulatedToolCalls.push(currentToolCall as ToolCall);
+                    currentToolCall = null;
+                  }
+                }
+              }
+            }
+
+            // Check if this is the end of the response
+            if (jsonData.choices[0]?.finish_reason === "tool_calls") {
+              // Execute tool calls
+              if (accumulatedToolCalls.length > 0) {
+                // Update message with tool calls
+                setMessages((prev) => {
+                  const updatedMessages = [...prev];
+                  updatedMessages[updatedMessages.length - 1] = {
+                    sender: "bot",
+                    text:
+                      accumulatedMessage ||
+                      "I'll help you with that. Let me use some tools...",
+                    toolCalls: accumulatedToolCalls,
+                  };
+                  return updatedMessages;
+                });
+
+                // Execute the tool calls
+                const toolResults = await executeToolCalls(
+                  accumulatedToolCalls
+                );
+
+                // Update message with tool results
+                setMessages((prev) => {
+                  const updatedMessages = [...prev];
+                  updatedMessages[updatedMessages.length - 1] = {
+                    ...updatedMessages[updatedMessages.length - 1],
+                    toolResults: toolResults,
+                  };
+                  return updatedMessages;
+                });
+
+                // Continue the conversation with tool results
+                await processLLMResponse();
+              }
+              return;
+            }
+          } catch (e) {
+            console.error("Failed to parse JSON:", e);
+          }
+        }
+      }
     }
   };
 
@@ -301,6 +547,18 @@ export default function ChatInterface() {
                   value={tempLlmUrl}
                   onChange={(e) => setTempLlmUrl(e.target.value)}
                   placeholder="Enter LLM API URL"
+                  className="w-full"
+                />
+              </div>
+
+              <div>
+                <label className="block text-sm font-medium text-gray-700 mb-1">
+                  Tools Server URL
+                </label>
+                <Input
+                  value={tempToolsUrl}
+                  onChange={(e) => setTempToolsUrl(e.target.value)}
+                  placeholder="Enter Tools Server URL"
                   className="w-full"
                 />
               </div>

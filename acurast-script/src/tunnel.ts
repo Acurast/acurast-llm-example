@@ -6,12 +6,12 @@ export async function createTunnelWithRetry(
   {
     port = 8080,
     retryDelay = 10000, // delay between retries in milliseconds
-  } = {}
+  } = {},
 ) {
   while (true) {
     try {
       const tunnel = await localtunnel({
-        host: "https://proxy.acu.run/",
+        host: "https://acu.run/",
         port,
         subdomain,
       });
@@ -19,7 +19,7 @@ export async function createTunnelWithRetry(
       // Check if we actually got the requested subdomain
       if ((tunnel as any).clientId === subdomain) {
         console.log(
-          `Successfully set up tunnel on subdomain: https://${subdomain}.acu.run`
+          `Successfully set up tunnel on subdomain: https://${subdomain}.acu.run`,
         );
         return tunnel;
       } else {
